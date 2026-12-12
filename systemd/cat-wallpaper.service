@@ -1,0 +1,7 @@
+[Unit]
+Description=Daily random high-res cat wallpaper (Pexels, via Omarchy)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/cat-wallpaper --daily
+Environment=PATH=%h/.local/bin:/usr/share/omarchy/bin:/usr/local/bin:/usr/bin:/bin

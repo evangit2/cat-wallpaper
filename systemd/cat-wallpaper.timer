@@ -1,0 +1,11 @@
+[Unit]
+Description=Run cat-wallpaper once a day
+
+[Timer]
+OnCalendar=*-*-* 09:00:00
+RandomizedDelaySec=2h
+Persistent=true
+Unit=cat-wallpaper.service
+
+[Install]
+WantedBy=timers.target

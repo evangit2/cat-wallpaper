@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""Daily random high-res cat wallpaper for Omarchy / Hyprland.
+
+Fetches a random landscape cat photo from Pexels (no API key needed),
+verifies it is actually high-res, saves it, and applies it with
+`omarchy theme bg set`. Designed to be run once a day by a systemd
+user timer (see cat-wallpaper.timer), or manually for a fresh cat now.
+
+State lives in ~/.local/share/cat-wallpaper/:
+  images/      downloaded wallpapers (newest 30 kept)
+  history.txt  Pexels photo IDs already used (so cats don't repeat)
+  current.json metadata for the wallpaper currently set
+"""
+
+import argparse
+import json
+import random
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import urllib.request
+from datetime import date
+from pathlib import Path
+
+STATE_DIR = Path.home() / ".local" / "share" / "cat-wallpaper"
+IMAGE_DIR = STATE_DIR / "images"
+HISTORY_FILE = STATE_DIR / "history.txt"
+CURRENT_FILE = STATE_DIR / "current.json"
+KEEP_IMAGES = 30
+
+# Landscape Pexels photo IDs verified at build time (aspect >= 1.3).
+# Used when the live Pexels search page can't be scraped. The live
+# search is tried first and covers far more than this list.
+FALLBACK_PEXELS_IDS = (
+    "13473569", "34743194", "30175192", "6900232", "33585484", "39495643",
+    "34345889", "33585483", "33585487", "35224529", "116835", "709481",
+    "30239303", "20338832", "40143604", "39354385", "35409277", "39453193",
+    "16622819", "7211205", "4961908", "10254185", "15265098", "38151502",
+    "39796902", "33212065", "7516115", "10254198", "7171995", "6021906",
+    "30374845", "38755933", "137023", "41235057", "16363031", "28808505",
+    "9709428", "31205394", "7790158", "4394837", "30374843", "10254193",
+    "19974271", "6244738", "19974275", "40236585", "20759366", "15261076",
+    "14730836", "19974274", "32727346", "35087309", "19974273", "10254186",
+    "22039004", "16295471", "40186835", "20759364", "16222016", "19225296",
+    "41012633", "19536406", "39556286", "17095800", "16222026", "7790014",
+    "40236596", "1265618", "4526178", "16664165", "36051766", "35569233",
+    "19492325", "16541989", "12908756", "19974272", "9709464", "14572715",
+    "4971355", "33573906", "16222021", "19468852", "37745576", "34111427",
+    "7202369", "28808508", "16264424", "40236604", "4154508", "5336353",
+    "33356850", "8867046", "41577622",
+)
+
+USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/130.0 Safari/537.36"
+)
+
+
+def log(msg):
+    print(f"cat-wallpaper: {msg}", flush=True)
+
+
+def fetch(url, timeout=30):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def jpeg_size(data):
+    """(width, height) of a JPEG from its SOF marker, or None."""
+    if len(data) < 4 or data[0] != 0xFF or data[1] != 0xD8:
+        return None
+    i = 2
+    while i + 9 <= len(data):
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        marker = data[i + 1]
+        if marker in (0xC0, 0xC1, 0xC2, 0xC3):
+            height, width = struct.unpack(">HH", data[i + 5:i + 9])
+            return width, height
+        if marker in (0xD8, 0xD9) or 0xD0 <= marker <= 0xD7:
+            i += 2
+            continue
+        length = struct.unpack(">H", data[i + 2:i + 4])[0]
+        i += 2 + length
+    return None
+
+
+def pexels_url(photo_id, width):
+    return (
+        f"https://images.pexels.com/photos/{photo_id}/"
+        f"pexels-photo-{photo_id}.jpeg?auto=compress&cs=tinysrgb&w={width}"
+    )
+
+
+def live_candidates():
+    """Photo IDs scraped from random Pexels search pages for 'cat'."""
+    ids = []
+    pages = list(range(1, 21))  # Pexels returns 404 beyond page 20 for this search
+    random.shuffle(pages)
+    successes = 0
+    for page in pages:
+        if successes >= 3:
+            break
+        try:
+            html = fetch(f"https://www.pexels.com/search/cat/?page={page}")
+        except Exception as exc:  # noqa: BLE001 - try next page/source
+            log(f"Pexels page {page} unavailable ({exc})")
+            continue
+        successes += 1
+        for pid in re.findall(rb"images\.pexels\.com/photos/(\d+)/", html):
+            pid = pid.decode()
+            if pid not in ids:
+                ids.append(pid)
+    return ids
+
+
+def load_history():
+    if HISTORY_FILE.exists():
+        return {line.strip() for line in HISTORY_FILE.read_text().splitlines() if line.strip()}
+    return set()
+
+
+def is_landscape(photo_id, min_ratio=1.3):
+    """Cheap orientation check on a small preview before downloading big."""
+    try:
+        size = jpeg_size(fetch(pexels_url(photo_id, 600), timeout=20))
+    except Exception:  # noqa: BLE001
+        return False
+    if not size or size[1] == 0:
+        return False
+    return size[0] / size[1] >= min_ratio
+
+
+def try_download(photo_id, min_width):
+    """Download full-size, verify resolution/orientation. Returns (path, size) or (None, None)."""
+    try:
+        data = fetch(pexels_url(photo_id, 3840), timeout=60)
+    except Exception as exc:  # noqa: BLE001
+        log(f"photo {photo_id}: download failed ({exc})")
+        return None, None
+    size = jpeg_size(data)
+    if not size:
+        log(f"photo {photo_id}: not a JPEG, skipping")
+        return None, None
+    width, height = size
+    if width < min_width or width <= height or width / height < 1.3:
+        log(f"photo {photo_id}: {width}x{height} rejected (need >={min_width}px wide, landscape)")
+        return None, None
+    if len(data) < 200_000:
+        log(f"photo {photo_id}: suspiciously small file ({len(data)} bytes), skipping")
+        return None, None
+    IMAGE_DIR.mkdir(parents=True, exist_ok=True)
+    path = IMAGE_DIR / f"{date.today().isoformat()}_{photo_id}.jpg"
+    path.write_bytes(data)
+    return path, (width, height)
+
+
+def set_background(path):
+    """Apply via Omarchy; fall back to repointing its background symlink."""
+    candidates = []
+    for name in ("omarchy-theme-bg-set",):
+        found = shutil.which(name)
+        if found:
+            candidates.append([found, str(path)])
+    omarchy_bin = Path("/usr/share/omarchy/bin/omarchy-theme-bg-set")
+    if omarchy_bin.exists():
+        candidates.append([str(omarchy_bin), str(path)])
+    for cmd in candidates:
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            if result.returncode == 0:
+                log(f"background set via {cmd[0]}")
+                return True
+            log(f"{cmd[0]} failed: {result.stderr.strip()}")
+        except Exception as exc:  # noqa: BLE001
+            log(f"{cmd[0]} failed: {exc}")
+    # Fallback: Omarchy reads current/background at shell start, and its
+    # shell IPC picks the symlink up in many cases too.
+    link = Path.home() / ".local/state/omarchy/current/background"
+    if link.parent.exists():
+        link.unlink(missing_ok=True)
+        link.symlink_to(path)
+        log(f"background symlink repointed to {path}")
+        return True
+    log("no Omarchy background mechanism found; image saved but not applied")
+    return False
+
+
+def prune_images(current_path):
+    images = sorted(IMAGE_DIR.glob("*.jpg"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for old in images[KEEP_IMAGES:]:
+        if old != current_path:
+            old.unlink(missing_ok=True)
+
+
+def new_cat():
+    history = load_history()
+    candidates = live_candidates()
+    source = "pexels-search"
+    if not candidates:
+        log("live Pexels search unavailable, using built-in photo pool")
+        candidates = list(FALLBACK_PEXELS_IDS)
+        source = "pexels-fallback-pool"
+    random.shuffle(candidates)
+
+    fresh = [pid for pid in candidates if pid not in history]
+    if not fresh:
+        log("every candidate already used recently; resetting history")
+        fresh = candidates
+
+    # Prefer landscape previews so we don't waste bandwidth on portraits.
+    landscape = [pid for pid in fresh[:60] if is_landscape(pid)]
+    random.shuffle(landscape)
+    pool = landscape or fresh
+
+    # First pass: insist on a genuinely high-res image. Second pass: relax.
+    for min_width in (2560, 1920):
+        for pid in pool:
+            path, size = try_download(pid, min_width)
+            if not path:
+                continue
+            today = date.today().isoformat()
+            meta = {
+                "date": today,
+                "pexels_id": pid,
+                "source": source,
+                "url": f"https://www.pexels.com/photo/{pid}/",
+                "file": str(path),
+                "width": size[0],
+                "height": size[1],
+            }
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            with HISTORY_FILE.open("a") as fh:
+                fh.write(pid + "\n")
+            CURRENT_FILE.write_text(json.dumps(meta, indent=2) + "\n")
+            prune_images(path)
+            applied = set_background(path)
+            log(f"new cat: Pexels #{pid} ({size[0]}x{size[1]}) -> {path}")
+            log("applied" if applied else "saved only (not applied)")
+            return 0
+    log("no suitable high-res landscape cat photo found")
+    return 1
+
+
+def current_status():
+    if CURRENT_FILE.exists():
+        print(CURRENT_FILE.read_text().strip())
+        return 0
+    print("cat-wallpaper: no cat set yet; run `cat-wallpaper`")
+    return 0
+
+
+def already_done_today():
+    if not CURRENT_FILE.exists():
+        return False
+    try:
+        return json.loads(CURRENT_FILE.read_text()).get("date") == date.today().isoformat()
+    except (json.JSONDecodeError, OSError):
+        return False
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="cat-wallpaper",
+        description="Set a new random high-res cat photo as your Omarchy background.",
+    )
+    parser.add_argument("--daily", action="store_true",
+                        help="only fetch a new cat if one wasn't set today (used by the timer)")
+    parser.add_argument("--status", action="store_true", help="show the current cat's metadata")
+    args = parser.parse_args(argv)
+
+    if args.status:
+        return current_status()
+    if args.daily and already_done_today():
+        log("already set today's cat, nothing to do")
+        return 0
+    return new_cat()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
