@@ -50,9 +50,13 @@ cat-wallpaper --daily      # new cat only if none was set today (what the timer 
   `~/.local/share/cat-wallpaper/history.txt`.
 - **Applied with:** `omarchy theme bg set <file>` (the supported Omarchy way),
   falling back to repointing `~/.local/state/omarchy/current/background`.
-- **Schedule:** `systemd/cat-wallpaper.timer` — daily at 09:00 with up to 2h
-  random delay, `Persistent=true` so a missed day (machine off/asleep) is
-  caught up at next login.
+- **Schedule:** `systemd/cat-wallpaper.timer` — daily at 09:00, plus within
+  1 minute of login/startup (`OnActiveSec=1min` / `OnStartupSec=1min`) with
+  `Persistent=true`, so if the machine was off/asleep over the 09:00 elapse,
+  today's cat is fetched at next login instead of waiting. No randomized
+  delay: that previously pushed a past-due catch-up up to 2h after boot.
+  `--daily` ensures at most one new cat per day, so whichever trigger fires
+  first wins and the others are no-ops.
 
 ## Files
 

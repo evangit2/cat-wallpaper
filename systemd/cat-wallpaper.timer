@@ -3,7 +3,8 @@ Description=Run cat-wallpaper once a day
 
 [Timer]
 OnCalendar=*-*-* 09:00:00
-RandomizedDelaySec=2h
+OnStartupSec=1min
+OnActiveSec=1min
 Persistent=true
 Unit=cat-wallpaper.service
 
