@@ -9,6 +9,9 @@ it's applied: landscape, at least 2560px wide if one is available (1920px
 floor otherwise). Already-shown photos are remembered in a history file so
 you don't get repeats.
 
+![Screenshot](docs/screenshot.jpg)
+*Screenshot wallpaper photo by [Jakub Zerdzicki](https://www.pexels.com/photo/27413592/) via Pexels ([Pexels License](https://www.pexels.com/license/)).*
+
 ## Why a new project?
 
 Existing projects get close but none does exactly this on Omarchy/Hyprland:
@@ -65,6 +68,7 @@ cat-wallpaper --daily      # new cat only if none was set today (what the timer 
 | `cat-wallpaper` | The tool itself (single-file Python 3, stdlib only) |
 | `install.sh` / `uninstall.sh` | Install to `~/.local/bin` + systemd user units; `--purge` on uninstall also removes downloaded cats |
 | `systemd/cat-wallpaper.{service,timer}` | The daily timer |
+| `docs/screenshot.jpg` | README screenshot (wallpaper by Jakub Zerdzicki via Pexels, see credit above) |
 
 State and downloaded images live in `~/.local/share/cat-wallpaper/`
 (`images/` keeps the newest 30, plus `history.txt` and `current.json`).
