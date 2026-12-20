@@ -18,14 +18,17 @@ you don't get repeats.
 ```bash
 curl -fsSL https://raw.githubusercontent.com/evangit2/cat-wallpaper/main/install.sh | bash
 ```
-No sudo, no pip installs (Python 3 stdlib only). Safe to re-run — it just
-updates the copy and re-enables the daily schedule.
-
-**Windows** (PowerShell — needs Python 3 on PATH; if missing, the installer
-tells you the one `winget install Python.Python.3.13` command to run first)
+**Windows**
 ```powershell
 irm https://raw.githubusercontent.com/evangit2/cat-wallpaper/main/install.ps1 | iex
 ```
+
+Each installer handles everything for you: it checks for Python 3 and
+installs it if missing (Windows `winget` → official python.org installer;
+macOS Xcode Command Line Tools → Homebrew → python.org; Linux your distro's
+package manager), downloads the tool when run as a one-liner, sets up the
+daily schedule, and if anything fails it explains the exact fix in plain
+language. No pip installs (Python stdlib only). Safe to re-run.
 
 Prefer a checkout? `git clone` the repo, then `./install.sh` (Linux/macOS)
 or `.\install.ps1` (Windows). Add `--no-run` / `-NoRun` to install without
