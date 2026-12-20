@@ -1,12 +1,20 @@
 #!/usr/bin/env python3
-"""Daily random high-res cat wallpaper for Omarchy / Hyprland.
+"""Daily random high-res cat wallpaper for Linux, macOS, and Windows.
 
 Fetches a random landscape cat photo from Pexels (no API key needed),
-verifies it is actually high-res, saves it, and applies it with
-`omarchy theme bg set`. Designed to be run once a day by a systemd
-user timer (see cat-wallpaper.timer), or manually for a fresh cat now.
+verifies it is actually high-res, saves it, and applies it natively:
+  Linux   Omarchy/Hyprland via `omarchy theme bg set`
+  macOS   System Events via osascript (every desktop/space)
+  Windows SystemParametersInfoW via ctypes
+Designed to be run once a day by the OS scheduler (systemd timer,
+LaunchAgent, or Scheduled Task — see install.sh / install.ps1), or
+manually for a fresh cat now.
 
-State lives in ~/.local/share/cat-wallpaper/:
+State lives in a per-OS data directory:
+  Linux    ~/.local/share/cat-wallpaper/
+  macOS    ~/Library/Application Support/cat-wallpaper/
+  Windows  %LOCALAPPDATA%/cat-wallpaper/
+with:
   images/      downloaded wallpapers (newest 30 kept)
   history.txt  Pexels photo IDs already used (so cats don't repeat)
   current.json metadata for the wallpaper currently set
@@ -14,6 +22,7 @@ State lives in ~/.local/share/cat-wallpaper/:
 
 import argparse
 import json
+import os
 import random
 import re
 import shutil
@@ -24,7 +33,21 @@ import urllib.request
 from datetime import date
 from pathlib import Path
 
-STATE_DIR = Path.home() / ".local" / "share" / "cat-wallpaper"
+
+def _state_dir():
+    """Per-OS data directory (Linux path unchanged for existing users)."""
+    if sys.platform.startswith("win"):
+        base = os.environ.get("LOCALAPPDATA") or str(
+            Path.home() / "AppData" / "Local")
+        return Path(base) / "cat-wallpaper"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "cat-wallpaper"
+    return Path.home() / ".local" / "share" / "cat-wallpaper"
+
+
+STATE_DIR = _state_dir()
+LAUNCHD_LABEL = "com.evangit2.cat-wallpaper"
+WINDOWS_TASK_NAME = "cat-wallpaper"
 IMAGE_DIR = STATE_DIR / "images"
 HISTORY_FILE = STATE_DIR / "history.txt"
 CURRENT_FILE = STATE_DIR / "current.json"
@@ -52,10 +75,18 @@ FALLBACK_PEXELS_IDS = (
     "33356850", "8867046", "41577622",
 )
 
-USER_AGENT = (
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/130.0 Safari/537.36"
-)
+def _user_agent():
+    if sys.platform == "darwin":
+        plat = "Macintosh; Intel Mac OS X 10_15_7"
+    elif sys.platform.startswith("win"):
+        plat = "Windows NT 10.0; Win64; x64"
+    else:
+        plat = "X11; Linux x86_64"
+    return (f"Mozilla/5.0 ({plat}) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/130.0 Safari/537.36")
+
+
+USER_AGENT = _user_agent()
 
 
 def log(msg):
@@ -160,7 +191,16 @@ def try_download(photo_id, min_width):
 
 
 def set_background(path):
-    """Apply via Omarchy; fall back to repointing its background symlink."""
+    """Dispatch to the native OS setter. Only stdlib + OS built-ins."""
+    if sys.platform == "darwin":
+        return _set_macos(path)
+    if sys.platform.startswith("win"):
+        return _set_windows(path)
+    return _set_omarchy(path)
+
+
+def _set_omarchy(path):
+    """Linux: apply via Omarchy; fall back to repointing its symlink."""
     candidates = []
     for name in ("omarchy-theme-bg-set",):
         found = shutil.which(name)
@@ -188,6 +228,275 @@ def set_background(path):
         return True
     log("no Omarchy background mechanism found; image saved but not applied")
     return False
+
+
+MACOS_APPLESCRIPT = (
+    'tell application "System Events" to '
+    'set picture of every desktop to (("/" & "%s") as POSIX file)'
+)
+
+
+def _set_macos(path):
+    """
+    Apply on macOS via System Events (sets every desktop/space). The
+    image must be at a plain ASCII path; our state dir satisfies that
+    in practice. Falls back to a temp copy if the path has characters
+    that break the AppleScript string.
+    """
+    target = path
+    text = str(path)
+    if any(ord(c) < 32 or c in '"\\' for c in text):
+        import tempfile
+        target = Path(tempfile.gettempdir()) / f"cat-wallpaper-{path.name}"
+        shutil.copyfile(path, target)
+    script = MACOS_APPLESCRIPT % str(target)
+    try:
+        result = subprocess.run(
+            ["osascript", "-e", script],
+            capture_output=True, text=True, timeout=60)
+    except Exception as exc:  # noqa: BLE001
+        log(f"osascript failed: {exc}")
+        return False
+    if result.returncode == 0:
+        log(f"background set via osascript -> {target}")
+        return True
+    log(f"osascript failed: {result.stderr.strip()}")
+    return False
+
+
+def _set_windows(path):
+    """
+    Apply on Windows via SystemParametersInfoW(SPI_SETDESKWALLPAPER)
+    with SPIF_UPDATEINIFILE | SPIF_SENDCHANGE — persists across reboot
+    and broadcasts the change to running apps. No extra packages.
+    """
+    import ctypes
+    SPI_SETDESKWALLPAPER = 20
+    SPIF_UPDATEINIFILE = 0x01
+    SPIF_SENDCHANGE = 0x02
+    try:
+        ok = ctypes.windll.user32.SystemParametersInfoW(
+            SPI_SETDESKWALLPAPER, 0, str(path),
+            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE)
+    except Exception as exc:  # noqa: BLE001
+        log(f"SystemParametersInfo failed: {exc}")
+        return False
+    if ok:
+        log(f"background set via SystemParametersInfo -> {path}")
+        return True
+    log(f"SystemParametersInfo failed (GetLastError={ctypes.get_last_error()})")
+    return False
+
+
+def _plist_path():
+    return Path.home() / "Library" / "LaunchAgents" / f"{LAUNCHD_LABEL}.plist"
+
+
+def _plist_xml(python_path):
+    safe = str(python_path).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{LAUNCHD_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{safe}</string>
+        <string>--daily</string>
+    </array>
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>9</integer>
+        <key>Minute</key>
+        <integer>0</integer>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>{STATE_DIR}/cat-wallpaper.log</string>
+    <key>StandardErrorPath</key>
+    <string>{STATE_DIR}/cat-wallpaper.log</string>
+</dict>
+</plist>
+"""
+
+
+def _launchd_domain():
+    try:
+        uid = os.getuid()
+    except AttributeError:
+        return None
+    return f"gui/{uid}"
+
+
+def _launchctl(*args, timeout=60):
+    try:
+        return subprocess.run(["launchctl", *args],
+                              capture_output=True, text=True, timeout=timeout)
+    except Exception as exc:  # noqa: BLE001
+        log(f"launchctl {' '.join(args)} failed: {exc}")
+        return None
+
+
+def do_install(python_path=None, no_run=False):
+    """
+    Idempotent per-OS install of the daily scheduler. Used by the
+    one-liners (install.sh / install.ps1) via --install, and callable
+    directly: `cat-wallpaper --install`.
+    """
+    if sys.platform == "darwin":
+        return _install_macos(python_path or sys.executable, no_run)
+    if sys.platform.startswith("win"):
+        return _install_windows(no_run)
+    log("on Linux use install.sh (systemd user timer); nothing to do here")
+    return 1
+
+
+def _install_macos(python_path, no_run):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    plist = _plist_path()
+    plist.parent.mkdir(parents=True, exist_ok=True)
+    plist.write_text(_plist_xml(python_path))
+    domain = _launchd_domain()
+    # Unload any previous copy first so re-installs are clean.
+    if domain:
+        _launchctl("bootout", domain, str(plist))
+    result = _launchctl("bootstrap", domain, str(plist)) if domain else None
+    if result is not None and result.returncode != 0:
+        log(f"launchctl bootstrap failed: {result.stderr.strip()}")
+        log("falling back to legacy load (works on older macOS too)")
+        _launchctl("load", "-w", str(plist))
+    log(f"installed LaunchAgent: {plist}")
+    log("daily at 09:00, plus once at install/login (RunAtLoad; --daily "
+        "means at most one new cat per day)")
+    if not no_run:
+        return new_cat()
+    return 0
+
+
+def _install_windows(no_run):
+    # Register a per-user Scheduled Task that runs the script daily.
+    # The task's action points at this very file; pythonw.exe would be
+    # nicer (no console flash) but may not exist, so prefer python.exe
+    # next to the running interpreter, then fall back to `py`/`python`.
+    try:
+        script = Path(__file__).resolve()
+    except NameError:  # loaded without a file (embedded/test); use argv[0]
+        script = Path(sys.argv[0]).resolve()
+    # When run from a .py copy, sys.executable is python.exe; when run
+    # via the cat-wallpaper.cmd copy it is still the interpreter.
+    exe = Path(sys.executable)
+    pythonw = exe.with_name("pythonw.exe")
+    launcher = str(pythonw if pythonw.exists() else exe)
+    action = f'"{launcher}" "{script}" --daily'
+    xml = f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Daily random high-res cat wallpaper (Pexels)</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <CalendarTrigger>
+      <StartBoundary>2025-01-01T09:00:00</StartBoundary>
+      <Enabled>true</Enabled>
+      <ScheduleByDay>
+        <DaysInterval>1</DaysInterval>
+      </ScheduleByDay>
+    </CalendarTrigger>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardErrors>false</AllowHardErrors>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>true</RunOnlyIfNetworkAvailable>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <ExecutionTimeLimit>PT10M</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{launcher}</Command>
+      <Arguments>"{script}" --daily</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"""
+    task_file = STATE_DIR / "cat-wallpaper-task.xml"
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    # Task Scheduler wants UTF-16LE with BOM for /XML.
+    task_file.write_bytes(xml.encode("utf-16"))
+    result = subprocess.run(
+        ["schtasks", "/Create", "/TN", WINDOWS_TASK_NAME,
+         "/XML", str(task_file), "/F"],
+        capture_output=True, text=True, timeout=60)
+    if result.returncode != 0:
+        log(f"schtasks create failed: {(result.stderr or result.stdout).strip()}")
+        return 1
+    log(f"installed Scheduled Task: {WINDOWS_TASK_NAME} (daily 09:00 + at logon)")
+    if not no_run:
+        return new_cat()
+    return 0
+
+
+def do_uninstall(purge=False):
+    """Remove the OS scheduler; optionally purge state."""
+    rc = 0
+    if sys.platform == "darwin":
+        plist = _plist_path()
+        domain = _launchd_domain()
+        if domain:
+            _launchctl("bootout", domain, str(plist))
+        _launchctl("unload", "-w", str(plist))
+        plist.unlink(missing_ok=True)
+        log(f"removed LaunchAgent: {plist}")
+    elif sys.platform.startswith("win"):
+        result = subprocess.run(
+            ["schtasks", "/Delete", "/TN", WINDOWS_TASK_NAME, "/F"],
+            capture_output=True, text=True, timeout=60)
+        if result.returncode != 0:
+            log(f"schtasks delete: {(result.stderr or result.stdout).strip()}")
+            rc = 1
+        else:
+            log(f"removed Scheduled Task: {WINDOWS_TASK_NAME}")
+    else:
+        # Linux: systemd user units (also handled by uninstall.sh).
+        for cmd in (["systemctl", "--user", "disable", "--now",
+                     "cat-wallpaper.timer"],):
+            try:
+                subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            except Exception:  # noqa: BLE001
+                pass
+        for p in (Path.home() / ".config/systemd/user/cat-wallpaper.service",
+                  Path.home() / ".config/systemd/user/cat-wallpaper.timer"):
+            p.unlink(missing_ok=True)
+        try:
+            subprocess.run(["systemctl", "--user", "daemon-reload"],
+                           capture_output=True, text=True, timeout=60)
+        except Exception:  # noqa: BLE001
+            pass
+        log("removed systemd user units")
+
+    if purge:
+        shutil.rmtree(STATE_DIR, ignore_errors=True)
+        log(f"purged {STATE_DIR}")
+    else:
+        log("left downloaded cats/history in place "
+            "(pass --purge to remove them too); your current "
+            "background image was left in place")
+    return rc
 
 
 def prune_images(current_path):
@@ -263,18 +572,78 @@ def already_done_today():
         return False
 
 
+def do_stop():
+    """Pause the daily schedule without uninstalling (binary + state stay)."""
+    if sys.platform == "darwin":
+        plist = _plist_path()
+        domain = _launchd_domain()
+        if domain:
+            _launchctl("bootout", domain, str(plist))
+        log("stopped daily schedule (LaunchAgent unloaded). "
+            "Re-enable anytime with: cat-wallpaper --install")
+        return 0
+    if sys.platform.startswith("win"):
+        result = subprocess.run(
+            ["schtasks", "/Change", "/TN", WINDOWS_TASK_NAME, "/Disable"],
+            capture_output=True, text=True, timeout=60)
+        if result.returncode != 0:
+            log(f"schtasks disable: {(result.stderr or result.stdout).strip()}")
+            return 1
+        log("stopped daily schedule (task disabled). "
+            "Re-enable anytime with: cat-wallpaper --install")
+        return 0
+    # Linux
+    try:
+        subprocess.run(["systemctl", "--user", "disable", "--now",
+                        "cat-wallpaper.timer"],
+                       capture_output=True, text=True, timeout=60)
+    except Exception as exc:  # noqa: BLE001
+        log(f"systemctl disable failed: {exc}")
+        return 1
+    log("stopped daily schedule (timer disabled). "
+        "Re-enable with: ./install.sh  (or systemctl --user enable --now cat-wallpaper.timer)")
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="cat-wallpaper",
-        description="Set a new random high-res cat photo as your Omarchy background.",
+        description="Set a new random high-res cat photo as your desktop "
+                    "background (Linux/Omarchy, macOS, Windows).",
     )
     parser.add_argument("--daily", action="store_true",
-                        help="only fetch a new cat if one wasn't set today (used by the timer)")
-    parser.add_argument("--status", action="store_true", help="show the current cat's metadata")
+                        help="only fetch a new cat if one wasn't set today "
+                             "(what the daily scheduler runs)")
+    parser.add_argument("--status", action="store_true",
+                        help="show the current cat's metadata")
+    parser.add_argument("--install", action="store_true",
+                        help="(macOS/Windows) install + enable the daily "
+                             "scheduler and set today's cat; --no-run skips "
+                             "setting a cat")
+    parser.add_argument("--no-run", action="store_true",
+                        help="with --install: install only, don't set a cat yet")
+    parser.add_argument("--stop", action="store_true",
+                        help="pause the daily schedule (keeps the install "
+                             "and your downloaded cats)")
+    parser.add_argument("--uninstall", action="store_true",
+                        help="remove the daily scheduler (and, with --purge, "
+                             "the binary, state, and downloaded cats)")
+    parser.add_argument("--purge", action="store_true",
+                        help="with --uninstall: also delete downloaded cats "
+                             "and history")
     args = parser.parse_args(argv)
 
     if args.status:
         return current_status()
+    if args.stop:
+        return do_stop()
+    if args.uninstall:
+        return do_uninstall(purge=args.purge)
+    if args.install:
+        if sys.platform.startswith("win") or sys.platform == "darwin":
+            return do_install(no_run=args.no_run)
+        log("on Linux/Omarchy run ./install.sh (sets up the systemd timer)")
+        return 1
     if args.daily and already_done_today():
         log("already set today's cat, nothing to do")
         return 0
